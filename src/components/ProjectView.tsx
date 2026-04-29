@@ -375,6 +375,11 @@ export function ProjectView({
       // agent finishes and surface anything new (e.g. a generated .pptx)
       // as download chips on the assistant message.
       const beforeFileNames = new Set(projectFiles.map((f) => f.name));
+      const contextFileNames = new Set(
+        attachments
+          .filter((a) => a.hidden)
+          .map((a) => a.path.split('/').pop() || a.path),
+      );
 
       const parser = createArtifactParser();
       let liveHtml = '';
@@ -460,7 +465,9 @@ export function ProjectView({
           // and attach the new files to the assistant message as download
           // chips.
           void refreshProjectFiles().then((nextFiles) => {
-            const produced = nextFiles.filter((f) => !beforeFileNames.has(f.name));
+            const produced = nextFiles.filter(
+              (f) => !beforeFileNames.has(f.name) && !contextFileNames.has(f.name),
+            );
             setMessages((curr) => {
               const updated = curr.map((m) =>
                 m.id === assistantId
@@ -503,7 +510,9 @@ export function ProjectView({
           signal: controller.signal,
           handlers,
           projectId: project.id,
-          attachments: attachments.map((a) => a.path),
+          attachments: attachments
+            .filter((a) => a.sendToAgent !== false && a.kind !== 'folder')
+            .map((a) => a.path),
           model: choice?.model ?? null,
           reasoning: choice?.reasoning ?? null,
         });

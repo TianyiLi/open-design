@@ -263,6 +263,12 @@ export const en: Dict = {
   'chat.importGitHub': 'Connect GitHub',
   'chat.importWeb': 'Grab web element',
   'chat.importFolder': 'Link code folder',
+  'chat.importFolderLoading': 'Linking folder…',
+  'chat.importFolderUnsupported':
+    'Your browser does not support folder access. Use Chrome or Edge, or attach files manually.',
+  'chat.importFolderEmpty':
+    'No supported code or text files were found in that folder.',
+  'chat.importFolderFailed': 'Could not import that folder.',
   'chat.importSkills': 'Skills and design systems',
   'chat.importProject': 'Reference another project',
   'chat.send': 'Send',

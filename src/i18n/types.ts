@@ -272,6 +272,10 @@ export interface Dict {
   'chat.importGitHub': string;
   'chat.importWeb': string;
   'chat.importFolder': string;
+  'chat.importFolderLoading': string;
+  'chat.importFolderUnsupported': string;
+  'chat.importFolderEmpty': string;
+  'chat.importFolderFailed': string;
   'chat.importSkills': string;
   'chat.importProject': string;
   'chat.send': string;

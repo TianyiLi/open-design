@@ -58,8 +58,15 @@ export interface ChatMessage {
 export interface ChatAttachment {
   path: string;
   name: string;
-  kind: 'image' | 'file';
+  kind: 'image' | 'file' | 'folder';
   size?: number;
+  // Some attachments are transport-only context files materialized from a
+  // linked folder. They should be sent to the daemon, but not rendered as
+  // dozens of chips in the user's chat message.
+  hidden?: boolean;
+  // Folder chips are user-visible context handles, not project files. They
+  // summarize the linked source but should not be passed as daemon paths.
+  sendToAgent?: boolean;
 }
 
 export interface Artifact {

@@ -472,7 +472,7 @@ function UserMessage({
   onRequestOpenFile?: (name: string) => void;
   t: TranslateFn;
 }) {
-  const attachments = message.attachments ?? [];
+  const attachments = (message.attachments ?? []).filter((a) => !a.hidden);
   return (
     <div className="msg user">
       <div className="role">{t('chat.you')}</div>
@@ -481,6 +481,7 @@ function UserMessage({
           {attachments.map((a) => {
             const baseName = a.path.split('/').pop() || a.path;
             const openable =
+              a.kind !== 'folder' &&
               !!onRequestOpenFile &&
               (projectFileNames ? projectFileNames.has(baseName) : true);
             const handleOpen = openable
@@ -497,6 +498,8 @@ function UserMessage({
               >
                 {a.kind === 'image' && projectId ? (
                   <img src={projectRawUrl(projectId, a.path)} alt={a.name} />
+                ) : a.kind === 'folder' ? (
+                  <Icon name="folder" size={14} />
                 ) : (
                   <Icon name="file" size={14} />
                 )}

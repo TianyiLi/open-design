@@ -257,6 +257,11 @@ export const zhCN: Dict = {
   'chat.importGitHub': '连接 GitHub',
   'chat.importWeb': '抓取网页元素',
   'chat.importFolder': '关联代码目录',
+  'chat.importFolderLoading': '正在关联目录…',
+  'chat.importFolderUnsupported':
+    '当前浏览器不支持目录访问。请使用 Chrome 或 Edge，或手动附加文件。',
+  'chat.importFolderEmpty': '这个目录里没有找到支持的代码或文本文件。',
+  'chat.importFolderFailed': '无法导入这个目录。',
   'chat.importSkills': '技能与设计体系',
   'chat.importProject': '引用其它项目',
   'chat.send': '发送',

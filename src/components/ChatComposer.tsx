@@ -13,6 +13,33 @@ import { Icon } from "./Icon";
 
 type TranslateFn = (key: keyof Dict, vars?: Record<string, string | number>) => string;
 
+interface FileSystemDirectoryHandle {
+  name: string;
+  entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
+}
+
+type FileSystemHandle =
+  | { kind: 'file'; name: string; getFile(): Promise<File> }
+  | FileSystemDirectoryHandle & { kind: 'directory' };
+
+interface WindowWithDirectoryPicker extends Window {
+  showDirectoryPicker?: (options?: { mode?: 'read' }) => Promise<FileSystemDirectoryHandle>;
+}
+
+interface RepoTreeFile {
+  path: string;
+  size: number;
+  handle: FileSystemHandle & { kind: 'file' };
+}
+
+interface LinkedCodeFolder {
+  id: string;
+  name: string;
+  root: FileSystemDirectoryHandle;
+  files: RepoTreeFile[] | null;
+  indexing: boolean;
+}
+
 interface Props {
   projectId: string | null;
   projectFiles: ProjectFile[];
@@ -63,6 +90,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, Props>(
     const t = useT();
     const [draft, setDraft] = useState(initialDraft ?? "");
     const [staged, setStaged] = useState<ChatAttachment[]>([]);
+    const [linkedFolders, setLinkedFolders] = useState<LinkedCodeFolder[]>([]);
     const [dragActive, setDragActive] = useState(false);
     const [mention, setMention] = useState<{
       q: string;
@@ -150,10 +178,41 @@ export const ChatComposer = forwardRef<ChatComposerHandle, Props>(
       if (!id) return;
       setUploading(true);
       try {
-        const attachments = await uploadProjectFiles(id, files);
+        const attachments = await uploadProjectFilesInBatches(id, files);
         setStaged((s) => [...s, ...attachments]);
       } finally {
         setUploading(false);
+      }
+    }
+
+    async function importCodeFolder() {
+      const picker = (window as WindowWithDirectoryPicker).showDirectoryPicker;
+      if (!picker) {
+        alert(t('chat.importFolderUnsupported'));
+        return;
+      }
+      setImportOpen(false);
+      try {
+        const root = await picker.call(window, { mode: 'read' });
+        const folderId = `${Date.now().toString(36)}-${Math.random()
+          .toString(36)
+          .slice(2, 8)}`;
+        setLinkedFolders((folders) => [
+          ...folders,
+          { id: folderId, name: root.name, root, files: null, indexing: true },
+        ]);
+        void collectRepoTree(root).then((files) => {
+          setLinkedFolders((folders) =>
+            folders.map((folder) =>
+              folder.id === folderId
+                ? { ...folder, files, indexing: false }
+                : folder,
+            ),
+          );
+        });
+      } catch (err) {
+        if (isAbortError(err)) return;
+        alert(t('chat.importFolderFailed'));
       }
     }
 
@@ -223,11 +282,29 @@ export const ChatComposer = forwardRef<ChatComposerHandle, Props>(
       setStaged((s) => s.filter((a) => a.path !== p));
     }
 
+    function removeLinkedFolder(id: string) {
+      setLinkedFolders((folders) => folders.filter((folder) => folder.id !== id));
+    }
+
     async function submit() {
       const prompt = draft.trim();
-      if (!prompt || streaming) return;
-      onSend(prompt, staged);
-      reset();
+      if (!prompt || streaming || uploading) return;
+      const id = await ensureProject();
+      if (!id) return;
+      setUploading(true);
+      try {
+        const folderAttachments = await materializeLinkedFolders(id, prompt, linkedFolders);
+        const folderChips = linkedFolders.map((folder): ChatAttachment => ({
+          path: `linked-folder:${folder.id}`,
+          name: folder.name,
+          kind: 'folder',
+          sendToAgent: false,
+        }));
+        onSend(prompt, [...staged, ...folderChips, ...folderAttachments]);
+        reset();
+      } finally {
+        setUploading(false);
+      }
     }
 
     // The @-picker treats the project listing as path-shaped (path + size).
@@ -255,11 +332,13 @@ export const ChatComposer = forwardRef<ChatComposerHandle, Props>(
         onDrop={handleDrop}
       >
         <div className="composer-shell">
-          {staged.length > 0 ? (
+          {staged.length > 0 || linkedFolders.length > 0 ? (
             <StagedAttachments
               attachments={staged}
+              linkedFolders={linkedFolders}
               projectId={projectId}
               onRemove={removeStaged}
+              onRemoveFolder={removeLinkedFolder}
               t={t}
             />
           ) : null}
@@ -343,7 +422,13 @@ export const ChatComposer = forwardRef<ChatComposerHandle, Props>(
                   <ImportItem icon="upload" label={t('chat.importFig')} t={t} />
                   <ImportItem icon="link" label={t('chat.importGitHub')} t={t} />
                   <ImportItem icon="grid" label={t('chat.importWeb')} t={t} />
-                  <ImportItem icon="folder" label={t('chat.importFolder')} t={t} />
+                  <ImportItem
+                    icon="folder"
+                    label={uploading ? t('chat.importFolderLoading') : t('chat.importFolder')}
+                    t={t}
+                    onClick={() => void importCodeFolder()}
+                    disabled={false}
+                  />
                   <ImportItem
                     icon="sparkles"
                     label={t('chat.importSkills')}
@@ -368,9 +453,9 @@ export const ChatComposer = forwardRef<ChatComposerHandle, Props>(
                 type="button"
                 className="composer-send"
                 onClick={() => void submit()}
-                disabled={!draft.trim()}
+                disabled={!draft.trim() || uploading}
               >
-                <Icon name="send" size={13} />
+                <Icon name={uploading ? "spinner" : "send"} size={13} />
                 <span>{t('chat.send')}</span>
               </button>
             )}
@@ -384,17 +469,39 @@ export const ChatComposer = forwardRef<ChatComposerHandle, Props>(
 
 function StagedAttachments({
   attachments,
+  linkedFolders,
   projectId,
   onRemove,
+  onRemoveFolder,
   t,
 }: {
   attachments: ChatAttachment[];
+  linkedFolders: LinkedCodeFolder[];
   projectId: string | null;
   onRemove: (path: string) => void;
+  onRemoveFolder: (id: string) => void;
   t: TranslateFn;
 }) {
   return (
     <div className="staged-row">
+      {linkedFolders.map((folder) => (
+        <div key={folder.id} className="staged-chip staged-file">
+          <span className="staged-icon" aria-hidden>
+            <Icon name={folder.indexing ? "spinner" : "folder"} size={13} />
+          </span>
+          <span className="staged-name" title={folder.name}>
+            {folder.name}
+          </span>
+          <button
+            className="staged-remove"
+            onClick={() => onRemoveFolder(folder.id)}
+            title={t('common.delete')}
+            aria-label={t('chat.removeAria', { name: folder.name })}
+          >
+            <Icon name="close" size={11} />
+          </button>
+        </div>
+      ))}
       {attachments.map((a) => (
         <div key={a.path} className={`staged-chip staged-${a.kind}`}>
           {a.kind === "image" && projectId ? (
@@ -425,10 +532,14 @@ function ImportItem({
   icon,
   label,
   t,
+  onClick,
+  disabled = true,
 }: {
   icon: "upload" | "link" | "grid" | "folder" | "sparkles" | "file";
   label: string;
   t: TranslateFn;
+  onClick?: () => void;
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -436,15 +547,20 @@ function ImportItem({
       className="composer-import-item"
       role="menuitem"
       tabIndex={-1}
-      disabled
-      title={t('chat.importComingSoon')}
-      onClick={(e) => e.preventDefault()}
+      disabled={disabled}
+      title={disabled ? t('chat.importComingSoon') : label}
+      onClick={(e) => {
+        e.preventDefault();
+        onClick?.();
+      }}
     >
       <span className="ico" aria-hidden>
         <Icon name={icon} size={14} />
       </span>
       <span className="composer-import-item-label">{label}</span>
-      <span className="composer-import-item-soon">{t('chat.importSoon')}</span>
+      {disabled ? (
+        <span className="composer-import-item-soon">{t('chat.importSoon')}</span>
+      ) : null}
     </button>
   );
 }
@@ -483,6 +599,168 @@ function MentionPopover({
 
 function looksLikeImage(name: string): boolean {
   return /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i.test(name);
+}
+
+const UPLOAD_BATCH_SIZE = 12;
+const MAX_CODE_FOLDER_ATTACHMENTS = 12;
+const MAX_REPO_TREE_FILES = 2000;
+const MAX_CODE_FILE_BYTES = 512 * 1024;
+const SKIP_DIRS = new Set([
+  '.git',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.vercel',
+  'build',
+  'coverage',
+  'dist',
+  'node_modules',
+]);
+const CODE_FILE_RE =
+  /\.(astro|c|cc|cpp|cs|css|csv|go|h|hpp|html?|java|js|jsx|json|jsonc|less|md|mdx|mjs|mts|php|py|rb|rs|sass|scss|sh|sql|svelte|swift|toml|ts|tsx|txt|vue|xml|ya?ml)$/i;
+const CODE_BASENAMES = new Set([
+  '.env.example',
+  '.gitignore',
+  'Dockerfile',
+  'Gemfile',
+  'Makefile',
+  'Procfile',
+]);
+const IMPORTANT_CODE_FILES = new Set([
+  'app.tsx',
+  'index.html',
+  'main.tsx',
+  'package.json',
+  'readme.md',
+  'vite.config.ts',
+]);
+
+async function uploadProjectFilesInBatches(
+  projectId: string,
+  files: File[],
+): Promise<ChatAttachment[]> {
+  const out: ChatAttachment[] = [];
+  for (let i = 0; i < files.length; i += UPLOAD_BATCH_SIZE) {
+    out.push(
+      ...(await uploadProjectFiles(projectId, files.slice(i, i + UPLOAD_BATCH_SIZE))).map(
+        (attachment) => ({ ...attachment, hidden: true }),
+      ),
+    );
+  }
+  return out;
+}
+
+async function collectRepoTree(
+  root: FileSystemDirectoryHandle,
+): Promise<RepoTreeFile[]> {
+  const out: RepoTreeFile[] = [];
+  await collectFromDirectory(root, '', out);
+  return out;
+}
+
+async function collectFromDirectory(
+  dir: FileSystemDirectoryHandle,
+  prefix: string,
+  out: RepoTreeFile[],
+): Promise<void> {
+  if (out.length >= MAX_REPO_TREE_FILES) return;
+  for await (const [name, handle] of dir.entries()) {
+    if (out.length >= MAX_REPO_TREE_FILES) return;
+    if (handle.kind === 'directory') {
+      if (SKIP_DIRS.has(name) || name.startsWith('.')) continue;
+      await collectFromDirectory(handle, joinRepoPath(prefix, name), out);
+      continue;
+    }
+    if (!shouldImportCodeFile(name)) continue;
+    const file = await handle.getFile();
+    if (file.size > MAX_CODE_FILE_BYTES) continue;
+    out.push({ path: joinRepoPath(prefix, name), size: file.size, handle });
+  }
+}
+
+async function materializeLinkedFolders(
+  projectId: string,
+  prompt: string,
+  folders: LinkedCodeFolder[],
+): Promise<ChatAttachment[]> {
+  if (folders.length === 0) return [];
+  const files: File[] = [];
+  for (const folder of folders) {
+    const tree = folder.files ?? (await collectRepoTree(folder.root));
+    if (tree.length === 0) continue;
+    files.push(makeRepoTreeManifest(folder.name, tree));
+    const selected = selectRelevantRepoFiles(prompt, tree);
+    for (const entry of selected) {
+      const file = await entry.handle.getFile();
+      files.push(
+        new File([file], flattenFolderPath(`${folder.name}/${entry.path}`), {
+          type: file.type,
+          lastModified: file.lastModified,
+        }),
+      );
+    }
+  }
+  return uploadProjectFilesInBatches(projectId, files);
+}
+
+function selectRelevantRepoFiles(prompt: string, tree: RepoTreeFile[]): RepoTreeFile[] {
+  const terms = new Set(
+    prompt
+      .toLowerCase()
+      .split(/[^a-z0-9._-]+/i)
+      .filter((term) => term.length >= 3),
+  );
+  return [...tree]
+    .map((entry) => ({ entry, score: scoreRepoFile(entry.path, terms) }))
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.entry.path.localeCompare(b.entry.path))
+    .slice(0, MAX_CODE_FOLDER_ATTACHMENTS)
+    .map((item) => item.entry);
+}
+
+function scoreRepoFile(path: string, terms: Set<string>): number {
+  const lower = path.toLowerCase();
+  let score = 0;
+  for (const term of terms) {
+    if (lower.includes(term)) score += term.length;
+  }
+  const name = lower.split('/').pop() ?? lower;
+  if (IMPORTANT_CODE_FILES.has(name)) score += 20;
+  if (lower.includes('/src/')) score += 4;
+  if (/\.(tsx|ts|jsx|js|css|scss)$/i.test(lower)) score += 2;
+  return score;
+}
+
+function makeRepoTreeManifest(folderName: string, tree: RepoTreeFile[]): File {
+  const lines = [
+    `Linked code folder: ${folderName}`,
+    `Files indexed: ${tree.length}`,
+    '',
+    ...tree.map((entry) => `${entry.path}\t${prettySize(entry.size)}`),
+  ];
+  return new File([lines.join('\n')], flattenFolderPath(`${folderName}/repo-tree.txt`), {
+    type: 'text/plain',
+  });
+}
+
+function joinRepoPath(prefix: string, name: string): string {
+  return prefix ? `${prefix}/${name}` : name;
+}
+
+function shouldImportCodeFile(name: string): boolean {
+  return CODE_FILE_RE.test(name) || CODE_BASENAMES.has(name);
+}
+
+function flattenFolderPath(path: string): string {
+  return path
+    .split('/')
+    .filter(Boolean)
+    .join('__')
+    .replace(/[^A-Za-z0-9._-]/g, '_');
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
 }
 
 function prettySize(bytes: number): string {
